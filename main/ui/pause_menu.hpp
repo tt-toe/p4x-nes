@@ -19,6 +19,7 @@ namespace ui {
 enum class PauseMenuResult : uint8_t {
     kStayOpen = 0,
     kResume,
+    kScheduleScreenshot,
     kExitToBrowser,
 };
 
@@ -33,6 +34,7 @@ public:
                            hw::AudioOut& audio,
                            AppConfig& cfg);
     void render(const emu::NesRunner& runner, const AppConfig& cfg);
+    void showToast(const std::string& msg) { setToast(msg); }
 
 private:
     enum ItemIndex : int {
@@ -45,6 +47,7 @@ private:
         kItemBrightness,
         kItemFps,
         kItemVirtualPad,
+        kItemScreenshot,
         kItemExit,
         kItemCount
     };

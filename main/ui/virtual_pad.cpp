@@ -86,6 +86,7 @@ const uint8_t* glyph5x7(char c) {
     };
     static const uint8_t kA[7] = {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11};
     static const uint8_t kB[7] = {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E};
+    static const uint8_t kD[7] = {0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C};
     static const uint8_t kE[7] = {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F};
     static const uint8_t kF[7] = {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10};
     static const uint8_t kL[7] = {0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F};
@@ -96,12 +97,14 @@ const uint8_t* glyph5x7(char c) {
     static const uint8_t kS[7] = {0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E};
     static const uint8_t kT[7] = {0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04};
     static const uint8_t kU[7] = {0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E};
+    static const uint8_t kV[7] = {0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04};
 
     if (c >= '0' && c <= '9') return kDigits[c - '0'];
     switch (c) {
         case '.': return kDot;
         case 'A': return kA;
         case 'B': return kB;
+        case 'D': return kD;
         case 'E': return kE;
         case 'F': return kF;
         case 'L': return kL;
@@ -112,6 +115,7 @@ const uint8_t* glyph5x7(char c) {
         case 'S': return kS;
         case 'T': return kT;
         case 'U': return kU;
+        case 'V': return kV;
         default:  return kSpace;
     }
 }
@@ -229,8 +233,9 @@ VirtualPadResult VirtualPad::update(const TouchPoint* points, int count, bool en
 void VirtualPad::drawOverlay(uint16_t* fb_rgb565, int width, int height,
                              bool draw_pad, uint8_t active_mask,
                              bool draw_fps, float fps,
-                             bool rotate180) {
-    if (!fb_rgb565 || (!draw_pad && !draw_fps)) {
+                             bool rotate180,
+                             int screenshot_badge) {
+    if (!fb_rgb565 || (!draw_pad && !draw_fps && screenshot_badge == 0)) {
         return;
     }
 
@@ -296,6 +301,23 @@ void VirtualPad::drawOverlay(uint16_t* fb_rgb565, int width, int height,
         const int by = 6;
         fillRectAlpha(fb_rgb565, width, height, bx, by, 108, 22, 0x0000, 175, rotate180);
         drawText5x7(fb_rgb565, width, height, bx + 6, by + 4, buf, kColorGreen, 2, rotate180);
+    }
+
+    if (screenshot_badge != 0) {
+        char buf[16];
+        uint16_t col = 0xFFE0; // yellow countdown
+        if (screenshot_badge > 0) {
+            int sec = (screenshot_badge > 9) ? 9 : screenshot_badge;
+            std::snprintf(buf, sizeof(buf), "SS %d", sec);
+        } else if (screenshot_badge == -1) {
+            std::snprintf(buf, sizeof(buf), "SAVED");
+            col = kColorGreen;
+        } else {
+            std::snprintf(buf, sizeof(buf), "SS ERR");
+            col = kColorRed;
+        }
+        fillRectAlpha(fb_rgb565, width, height, 6, 6, 86, 24, 0x0000, 185, rotate180);
+        drawText5x7(fb_rgb565, width, height, 12, 11, buf, col, 2, rotate180);
     }
 }
 

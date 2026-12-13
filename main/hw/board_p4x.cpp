@@ -1,7 +1,10 @@
 #include "board_p4x.hpp"
 
 #include <M5Unified.h>
+#include <lgfx/v1/platforms/esp32p4/Panel_DSI.hpp>
 #include <utility/M5IOE1_Class.hpp>
+#include <cstdio>
+#include <cstring>
 #include <driver/sdspi_host.h>
 #include <driver/spi_common.h>
 #include <esp_log.h>
@@ -177,6 +180,7 @@ void BoardP4X::ensureAppDirs() {
     mkdirIfNeeded(kAppDataDir);
     mkdirIfNeeded(kStateDir);
     mkdirIfNeeded(kSaveDir);
+    mkdirIfNeeded(kScreenshotDir);
 }
 
 void BoardP4X::setBrightness(uint8_t percent) {
@@ -203,6 +207,106 @@ bool BoardP4X::isExternalPower() {
     }
     int16_t vbus_mv = M5.Power.getVBUSVoltage();
     return vbus_mv >= 4000;
+}
+
+bool BoardP4X::saveScreenshotBmp(const uint16_t* fb_rgb565, int width, int height,
+                                 bool rot180,
+                                 std::string* out_path) {
+    if (!sd_mounted_ || !fb_rgb565 || width <= 0 || height <= 0 || width > 512) {
+        return false;
+    }
+    mkdirIfNeeded(kScreenshotDir);
+
+    static int s_next_idx = 1;
+    char path[96];
+    struct stat st {};
+    while (s_next_idx <= 9999) {
+        std::snprintf(path, sizeof(path), "%s/shot_%04d.bmp", kScreenshotDir, s_next_idx);
+        if (stat(path, &st) != 0) {
+            break;
+        }
+        ++s_next_idx;
+    }
+    if (s_next_idx > 9999) {
+        return false;
+    }
+
+    FILE* fp = std::fopen(path, "wb");
+    if (!fp) {
+        ESP_LOGE(TAG, "Failed to open screenshot file: %s", path);
+        return false;
+    }
+
+    const uint32_t row_bytes = static_cast<uint32_t>((width * 3 + 3) & ~3);
+    const uint32_t img_bytes = row_bytes * static_cast<uint32_t>(height);
+    const uint32_t file_bytes = 54u + img_bytes;
+
+    uint8_t hdr[54] = {};
+    hdr[0] = 'B';
+    hdr[1] = 'M';
+    hdr[2] = static_cast<uint8_t>(file_bytes & 0xFF);
+    hdr[3] = static_cast<uint8_t>((file_bytes >> 8) & 0xFF);
+    hdr[4] = static_cast<uint8_t>((file_bytes >> 16) & 0xFF);
+    hdr[5] = static_cast<uint8_t>((file_bytes >> 24) & 0xFF);
+    hdr[10] = 54;
+    hdr[14] = 40;
+    hdr[18] = static_cast<uint8_t>(width & 0xFF);
+    hdr[19] = static_cast<uint8_t>((width >> 8) & 0xFF);
+    hdr[22] = static_cast<uint8_t>(height & 0xFF);
+    hdr[23] = static_cast<uint8_t>((height >> 8) & 0xFF);
+    hdr[26] = 1;
+    hdr[28] = 24;
+    hdr[34] = static_cast<uint8_t>(img_bytes & 0xFF);
+    hdr[35] = static_cast<uint8_t>((img_bytes >> 8) & 0xFF);
+    hdr[36] = static_cast<uint8_t>((img_bytes >> 16) & 0xFF);
+    hdr[37] = static_cast<uint8_t>((img_bytes >> 24) & 0xFF);
+
+    bool ok = (std::fwrite(hdr, 1, sizeof(hdr), fp) == sizeof(hdr));
+    uint8_t row_buf[512 * 3] = {};
+    for (int y = height - 1; y >= 0 && ok; --y) {
+        const uint16_t* src_row = rot180
+            ? (fb_rgb565 + (height - 1 - y) * width)
+            : (fb_rgb565 + y * width);
+        for (int x = 0; x < width; ++x) {
+            uint16_t c = rot180 ? src_row[width - 1 - x] : src_row[x];
+            uint8_t r5 = static_cast<uint8_t>((c >> 11) & 0x1Fu);
+            uint8_t g6 = static_cast<uint8_t>((c >> 5) & 0x3Fu);
+            uint8_t b5 = static_cast<uint8_t>(c & 0x1Fu);
+            row_buf[x * 3 + 0] = static_cast<uint8_t>((b5 << 3) | (b5 >> 2));
+            row_buf[x * 3 + 1] = static_cast<uint8_t>((g6 << 2) | (g6 >> 4));
+            row_buf[x * 3 + 2] = static_cast<uint8_t>((r5 << 3) | (r5 >> 2));
+        }
+        if (std::fwrite(row_buf, 1, row_bytes, fp) != row_bytes) {
+            ok = false;
+        }
+    }
+
+    std::fclose(fp);
+    if (ok) {
+        ++s_next_idx;
+        if (out_path) *out_path = path;
+        ESP_LOGI(TAG, "Screenshot saved: %s (%lu bytes)", path, static_cast<unsigned long>(file_bytes));
+    } else {
+        ESP_LOGE(TAG, "Failed writing screenshot: %s", path);
+    }
+    return ok;
+}
+
+bool BoardP4X::captureDisplayBmp(std::string* out_path) {
+    if (!sd_mounted_) {
+        return false;
+    }
+    auto* panel = M5.Display.getPanel();
+    if (panel && panel->getBus() && panel->getBus()->busType() == lgfx::bus_type_t::bus_dsi) {
+        auto* dsi = static_cast<lgfx::Panel_DSI*>(panel);
+        auto* buf = static_cast<const uint16_t*>(dsi->config_detail().buffer);
+        if (buf && M5.Display.width() == kScreenWidth && M5.Display.height() == kScreenHeight) {
+            uint8_t total_rot = (panel->config().offset_rotation + M5.Display.getRotation()) & 3;
+            bool rot180 = (total_rot == 2);
+            return saveScreenshotBmp(buf, kScreenWidth, kScreenHeight, rot180, out_path);
+        }
+    }
+    return false;
 }
 
 } // namespace hw

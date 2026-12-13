@@ -13,11 +13,11 @@ namespace ui {
 
 namespace {
 constexpr int kPanelX = 32;
-constexpr int kPanelY = 18;
+constexpr int kPanelY = 12;
 constexpr int kPanelW = 416;
-constexpr int kPanelH = 444;
-constexpr int kTitleH = 42;
-constexpr int kRowH = 38;
+constexpr int kPanelH = 456;
+constexpr int kTitleH = 40;
+constexpr int kRowH = 36;
 constexpr int kListY = kPanelY + kTitleH + 6;
 
 constexpr uint16_t kColPanelBg   = 0x10A4;
@@ -161,6 +161,13 @@ PauseMenuResult PauseMenu::activateItem(int item, int dir,
             runner.setScaleMode(cfg.scale_mode, cfg.virtual_pad);
             dirty_ = true;
             break;
+
+        case kItemScreenshot:
+            if (!hw::BoardP4X::isSdMounted()) {
+                setToast("No microSD card");
+                break;
+            }
+            return PauseMenuResult::kScheduleScreenshot;
 
         case kItemExit:
             return PauseMenuResult::kExitToBrowser;
@@ -309,6 +316,7 @@ void PauseMenu::render(const emu::NesRunner& runner, const AppConfig& cfg) {
         "Brightness",
         "FPS Overlay",
         "Touch Pad",
+        "Screenshot (5s)",
         "Exit to ROM Menu",
     };
 
@@ -366,6 +374,11 @@ void PauseMenu::render(const emu::NesRunner& runner, const AppConfig& cfg) {
             c.setTextDatum(textdatum_t::middle_center);
             c.setTextColor(on ? kColAccent : kColMuted);
             c.drawString(on ? "ON" : "OFF", 394, y + kRowH / 2);
+        } else if (i == kItemScreenshot) {
+            c.fillRoundRect(356, y + 5, 76, kRowH - 10, 5, kColBtn);
+            c.setTextDatum(textdatum_t::middle_center);
+            c.setTextColor(0xFFE0);
+            c.drawString("5 SEC", 394, y + kRowH / 2);
         }
     }
 

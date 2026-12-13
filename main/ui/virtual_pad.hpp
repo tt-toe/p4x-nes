@@ -24,12 +24,14 @@ public:
     // lower half acts as multi-touch D-pad + Select/Start + B/A.
     VirtualPadResult update(const TouchPoint* points, int count, bool enabled);
 
-    // Draw semi-transparent virtual pad and/or FPS badge directly onto 480x480 RGB565 buffer.
-    // Set rotate180=true when drawing directly into Panel_ST7102's 180-degree rotated framebuffer.
+    // Draw semi-transparent virtual pad, FPS badge, and/or screenshot countdown badge
+    // directly onto 480x480 RGB565 buffer.
+    // screenshot_badge: 0=none, 1..5=countdown seconds ("SS 5".."SS 1"), -1="SAVED", -2="SS ERR"
     static void drawOverlay(uint16_t* fb_rgb565, int width, int height,
                             bool draw_pad, uint8_t active_mask,
                             bool draw_fps, float fps,
-                            bool rotate180 = false);
+                            bool rotate180 = false,
+                            int screenshot_badge = 0);
 
 private:
     bool prev_any_touch_ = false;

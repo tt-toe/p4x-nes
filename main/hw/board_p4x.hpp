@@ -17,6 +17,7 @@ constexpr const char* kSdMountPoint = "/sdcard";
 constexpr const char* kAppDataDir = "/sdcard/.p4x-nes";
 constexpr const char* kStateDir = "/sdcard/.p4x-nes/states";
 constexpr const char* kSaveDir = "/sdcard/.p4x-nes/saves";
+constexpr const char* kScreenshotDir = "/sdcard/screenshots";
 
 class BoardP4X {
 public:
@@ -29,6 +30,11 @@ public:
     static void setBrightness(uint8_t percent);
     static int getBatteryLevel();
     static bool isExternalPower();
+    static bool saveScreenshotBmp(const uint16_t* fb_rgb565, int width, int height,
+                                  bool rot180 = false,
+                                  std::string* out_path = nullptr);
+    // Capture whatever is currently displayed on the 480x480 LCD (game, pause menu, or ROM browser).
+    static bool captureDisplayBmp(std::string* out_path = nullptr);
 
 private:
     static bool enableL3bRail();

@@ -78,6 +78,7 @@ extern "C" void app_main(void) {
     std::atomic<uint8_t> overlay_pad_mask{0};
     std::atomic<bool> overlay_draw_pad{cfg.virtual_pad};
     std::atomic<bool> overlay_draw_fps{cfg.show_fps};
+    std::atomic<int> overlay_ss_badge{0};
 
     runner.setScaleMode(cfg.scale_mode, cfg.virtual_pad);
     runner.setShowFps(cfg.show_fps);
@@ -86,7 +87,8 @@ extern "C" void app_main(void) {
                                     overlay_draw_pad.load(std::memory_order_relaxed),
                                     overlay_pad_mask.load(std::memory_order_relaxed),
                                     overlay_draw_fps.load(std::memory_order_relaxed),
-                                    fps, rot180);
+                                    fps, rot180,
+                                    overlay_ss_badge.load(std::memory_order_relaxed));
     });
 
     ui::RomBrowser browser;
@@ -99,6 +101,8 @@ extern "C" void app_main(void) {
     std::string browser_error;
     uint32_t browser_error_until_ms = 0;
     uint32_t combo_hold_start_ms = 0;
+    uint32_t screenshot_due_ms = 0;
+    uint32_t screenshot_toast_until_ms = 0;
 
     bool prev_gb_connected = gb.isConnected();
     bool prev_usb_connected = usb_pad.isConnected();
@@ -135,6 +139,49 @@ extern "C" void app_main(void) {
             prev_gb_connected = gb.isConnected();
             prev_usb_connected = usb_pad.isConnected();
             browser.markDirty();
+        }
+
+        // Global 5-second screenshot timer: works in ANY state (Playing, Pause Menu, or ROM Browser)
+        if (screenshot_due_ms != 0) {
+            int32_t rem_ms = static_cast<int32_t>(screenshot_due_ms - t_ms);
+            if (rem_ms > 150) {
+                int sec = static_cast<int>((rem_ms + 999) / 1000);
+                if (sec > 5) sec = 5;
+                overlay_ss_badge.store(sec, std::memory_order_relaxed);
+            } else if (rem_ms > 0) {
+                // Hide countdown badge right before shutter fires so it won't appear in the saved BMP
+                overlay_ss_badge.store(0, std::memory_order_relaxed);
+            } else {
+                screenshot_due_ms = 0;
+                overlay_ss_badge.store(0, std::memory_order_relaxed);
+                if (state == AppState::kPlaying) {
+                    audio.pause();
+                    runner.syncRender();
+                }
+                std::string saved_path;
+                bool ok = hw::BoardP4X::captureDisplayBmp(&saved_path);
+                if (state == AppState::kPlaying) {
+                    audio.resume();
+                    overlay_ss_badge.store(ok ? -1 : -2, std::memory_order_relaxed);
+                    screenshot_toast_until_ms = nowMs() + 1500;
+                } else if (state == AppState::kPauseMenu) {
+                    if (ok) {
+                        size_t slash = saved_path.find_last_of('/');
+                        std::string fname = (slash != std::string::npos) ? saved_path.substr(slash + 1) : saved_path;
+                        pause_menu.showToast("Saved " + fname);
+                    } else {
+                        pause_menu.showToast("Screenshot Failed");
+                    }
+                } else if (state == AppState::kBrowser) {
+                    browser_error = ok ? "Screenshot saved!" : "Screenshot failed";
+                    browser_error_until_ms = nowMs() + 1800;
+                    browser.markDirty();
+                }
+            }
+        } else if (screenshot_toast_until_ms != 0 &&
+                   static_cast<int32_t>(t_ms - screenshot_toast_until_ms) >= 0) {
+            screenshot_toast_until_ms = 0;
+            overlay_ss_badge.store(0, std::memory_order_relaxed);
         }
 
         if (state == AppState::kBrowser) {
@@ -206,8 +253,14 @@ extern "C" void app_main(void) {
             overlay_draw_pad.store(cfg.virtual_pad, std::memory_order_relaxed);
             overlay_draw_fps.store(cfg.show_fps, std::memory_order_relaxed);
 
-            if (mres == ui::PauseMenuResult::kResume) {
+            if (mres == ui::PauseMenuResult::kResume ||
+                mres == ui::PauseMenuResult::kScheduleScreenshot) {
                 cfg.save(kConfigPath);
+                if (mres == ui::PauseMenuResult::kScheduleScreenshot) {
+                    screenshot_due_ms = nowMs() + 5000;
+                    screenshot_toast_until_ms = 0;
+                    overlay_ss_badge.store(5, std::memory_order_relaxed);
+                }
                 audio.resume();
                 state = AppState::kPlaying;
                 continue;
