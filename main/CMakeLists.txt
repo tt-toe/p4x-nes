@@ -1,0 +1,31 @@
+idf_component_register(
+    SRCS
+        "main.cpp"
+        "hw/board_p4x.cpp"
+        "hw/faces_gb.cpp"
+        "hw/usb_gamepad.cpp"
+        "hw/audio_out.cpp"
+        "emu/nes_scaler.cpp"
+        "emu/nes_osd.cpp"
+        "emu/nes_runner.cpp"
+        "ui/app_config.cpp"
+        "ui/rom_browser.cpp"
+        "ui/virtual_pad.cpp"
+        "ui/pause_menu.cpp"
+    INCLUDE_DIRS
+        "."
+        "hw"
+        "emu"
+        "ui"
+    REQUIRES
+        nofrendo
+        m5unified
+        fatfs
+        sdmmc
+        driver
+        esp_timer
+        vfs
+        usb
+    EMBED_FILES
+        "../roms/poker_shootem.nes"
+)

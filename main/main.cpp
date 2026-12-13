@@ -1,0 +1,227 @@
+#include "emu/nes_runner.hpp"
+#include "hw/audio_out.hpp"
+#include "hw/board_p4x.hpp"
+#include "hw/faces_gb.hpp"
+#include "hw/usb_gamepad.hpp"
+#include "ui/app_config.hpp"
+#include "ui/pause_menu.hpp"
+#include "ui/rom_browser.hpp"
+#include "ui/virtual_pad.hpp"
+
+#include <M5Unified.h>
+#include <atomic>
+#include <esp_log.h>
+#include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <string>
+
+namespace {
+
+const char* TAG = "p4x_nes";
+constexpr const char* kConfigPath = "/sdcard/.p4x-nes/config.ini";
+
+enum class AppState : uint8_t {
+    kBrowser = 0,
+    kPlaying,
+    kPauseMenu,
+};
+
+uint32_t nowMs() {
+    return static_cast<uint32_t>(esp_timer_get_time() / 1000);
+}
+
+int readTouchPoints(ui::TouchPoint* out, int max_points) {
+    int count = M5.Touch.getCount();
+    if (count > max_points) {
+        count = max_points;
+    }
+    for (int i = 0; i < count; ++i) {
+        auto d = M5.Touch.getDetail(i);
+        out[i].x = d.x;
+        out[i].y = d.y;
+        out[i].pressed = d.isPressed();
+        out[i].just_pressed = d.wasPressed();
+    }
+    return count;
+}
+
+} // namespace
+
+extern "C" void app_main(void) {
+    ESP_LOGI(TAG, "Starting P4X NES Emulator");
+
+    hw::BoardP4X::init();
+
+    ui::AppConfig cfg;
+    if (hw::BoardP4X::isSdMounted()) {
+        cfg.load(kConfigPath);
+    }
+
+    hw::BoardP4X::setBrightness(cfg.brightness);
+
+    hw::AudioOut audio;
+    audio.init(cfg.volume);
+
+    hw::FacesGameboy gb;
+    gb.init(cfg.faces_bottom);
+
+    hw::UsbGamepad usb_pad;
+    usb_pad.init();
+
+    emu::NesRunner runner;
+    if (!runner.init(&audio)) {
+        ESP_LOGE(TAG, "NesRunner init failed");
+        return;
+    }
+
+    std::atomic<uint8_t> overlay_pad_mask{0};
+    std::atomic<bool> overlay_draw_pad{cfg.virtual_pad};
+    std::atomic<bool> overlay_draw_fps{cfg.show_fps};
+
+    runner.setScaleMode(cfg.scale_mode, cfg.virtual_pad);
+    runner.setShowFps(cfg.show_fps);
+    runner.setOverlayCallback([&](uint16_t* fb, int w, int h, float fps, bool rot180) {
+        ui::VirtualPad::drawOverlay(fb, w, h,
+                                    overlay_draw_pad.load(std::memory_order_relaxed),
+                                    overlay_pad_mask.load(std::memory_order_relaxed),
+                                    overlay_draw_fps.load(std::memory_order_relaxed),
+                                    fps, rot180);
+    });
+
+    ui::RomBrowser browser;
+    browser.init(hw::kSdMountPoint, cfg.last_dir);
+
+    ui::VirtualPad vpad;
+    ui::PauseMenu pause_menu;
+
+    AppState state = AppState::kBrowser;
+    std::string browser_error;
+    uint32_t browser_error_until_ms = 0;
+    uint32_t combo_hold_start_ms = 0;
+
+    bool prev_gb_connected = gb.isConnected();
+    bool prev_usb_connected = usb_pad.isConnected();
+    uint32_t play_frame_idx = 0;
+    ui::VirtualPadResult last_vpad_res = {};
+
+    while (true) {
+        const uint32_t t_ms = nowMs();
+        if (state != AppState::kPlaying) {
+            M5.update();
+        } else {
+            // Decimate CST3530 touch I2C reads during gameplay (30Hz with virtual pad, 15Hz without)
+            const uint32_t touch_div = cfg.virtual_pad ? 2u : 4u;
+            if ((play_frame_idx % touch_div) == 0) {
+                M5.update();
+                ui::TouchPoint pts[5];
+                int pt_count = readTouchPoints(pts, 5);
+                last_vpad_res = vpad.update(pts, pt_count, cfg.virtual_pad);
+            } else {
+                last_vpad_res.open_menu_requested = false;
+            }
+            ++play_frame_idx;
+        }
+        gb.poll(t_ms);
+        usb_pad.update(t_ms);
+
+        hw::PadInput combined_hw_pad = {
+            static_cast<uint8_t>(gb.pressed() | usb_pad.pressed()),
+            static_cast<uint8_t>(gb.justPressed() | usb_pad.justPressed()),
+            static_cast<uint8_t>(gb.repeated() | usb_pad.repeated()),
+        };
+
+        if (gb.isConnected() != prev_gb_connected || usb_pad.isConnected() != prev_usb_connected) {
+            prev_gb_connected = gb.isConnected();
+            prev_usb_connected = usb_pad.isConnected();
+            browser.markDirty();
+        }
+
+        if (state == AppState::kBrowser) {
+            if (!browser_error.empty() && static_cast<int32_t>(t_ms - browser_error_until_ms) >= 0) {
+                browser_error.clear();
+            }
+
+            ui::BrowserAction act = browser.update(combined_hw_pad);
+            if (act.cycle_faces_bottom) {
+                int next = (static_cast<int>(cfg.faces_bottom) + 1) % 3;
+                cfg.faces_bottom = static_cast<hw::FacesBottomType>(next);
+                gb.setBottomType(cfg.faces_bottom);
+                if (hw::BoardP4X::isSdMounted()) {
+                    cfg.save(kConfigPath);
+                }
+                browser.markDirty();
+            }
+            if (act.launch_rom) {
+                std::string err;
+                if (runner.loadRom(act.rom_path, &err)) {
+                    cfg.last_dir = browser.currentDir();
+                    cfg.save(kConfigPath);
+                    overlay_draw_pad.store(cfg.virtual_pad, std::memory_order_relaxed);
+                    overlay_draw_fps.store(cfg.show_fps, std::memory_order_relaxed);
+                    audio.resume();
+                    combo_hold_start_ms = 0;
+                    state = AppState::kPlaying;
+                    continue;
+                } else {
+                    browser_error = err.empty() ? "Failed to load ROM" : err;
+                    browser_error_until_ms = t_ms + 2500;
+                }
+            }
+
+            browser.render(gb.isConnected(), hw::facesBottomName(cfg.faces_bottom),
+                           usb_pad.isConnected(), browser_error);
+            vTaskDelay(pdMS_TO_TICKS(16));
+        } else if (state == AppState::kPlaying) {
+            const ui::VirtualPadResult& vres = last_vpad_res;
+
+            uint8_t combined_pad = static_cast<uint8_t>(combined_hw_pad.pressed | vres.pad_mask);
+            overlay_pad_mask.store(combined_pad, std::memory_order_relaxed);
+
+            // Allow SELECT + START hold (700ms) on Faces Gameboy or USB gamepad as menu trigger
+            bool combo_held = ((combined_hw_pad.pressed & (hw::kBtnSelect | hw::kBtnStart)) ==
+                               (hw::kBtnSelect | hw::kBtnStart));
+            bool combo_trigger = false;
+            if (combo_held) {
+                if (combo_hold_start_ms == 0) {
+                    combo_hold_start_ms = t_ms;
+                } else if (t_ms - combo_hold_start_ms >= 700) {
+                    combo_trigger = true;
+                    combo_hold_start_ms = 0;
+                }
+            } else {
+                combo_hold_start_ms = 0;
+            }
+
+            if (vres.open_menu_requested || combo_trigger) {
+                audio.pause();
+                pause_menu.open(runner.snapshotFramebuffer());
+                state = AppState::kPauseMenu;
+                continue;
+            }
+
+            runner.stepFrame(combined_pad);
+        } else if (state == AppState::kPauseMenu) {
+            ui::PauseMenuResult mres = pause_menu.update(combined_hw_pad, runner, audio, cfg);
+            overlay_draw_pad.store(cfg.virtual_pad, std::memory_order_relaxed);
+            overlay_draw_fps.store(cfg.show_fps, std::memory_order_relaxed);
+
+            if (mres == ui::PauseMenuResult::kResume) {
+                cfg.save(kConfigPath);
+                audio.resume();
+                state = AppState::kPlaying;
+                continue;
+            }
+            if (mres == ui::PauseMenuResult::kExitToBrowser) {
+                cfg.save(kConfigPath);
+                runner.unloadRom();
+                browser.refresh();
+                state = AppState::kBrowser;
+                continue;
+            }
+
+            pause_menu.render(runner, cfg);
+            vTaskDelay(pdMS_TO_TICKS(16));
+        }
+    }
+}
