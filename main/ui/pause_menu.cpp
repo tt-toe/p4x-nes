@@ -330,7 +330,7 @@ void PauseMenu::render(const emu::NesRunner& runner, const AppConfig& cfg) {
 
         c.setTextDatum(textdatum_t::middle_left);
         c.setTextSize(2);
-        c.setTextColor((i == kItemExit) ? 0xFBE0 : TFT_WHITE);
+        c.setTextColor((i == kItemExit) ? 0xDD57 : TFT_WHITE); // subtle pale pink for Exit
         c.drawString(kLabels[i], kPanelX + 22, y + kRowH / 2);
 
         // Right-side value / controls

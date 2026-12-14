@@ -31,17 +31,15 @@ uint32_t nowMs() {
     return static_cast<uint32_t>(esp_timer_get_time() / 1000);
 }
 
-int readTouchPoints(ui::TouchPoint* out, int max_points) {
-    int count = M5.Touch.getCount();
-    if (count > max_points) {
-        count = max_points;
-    }
+int readDirectTouchPoints(ui::TouchPoint* out, int max_points, bool prev_any_pressed) {
+    lgfx::touch_point_t raw[5];
+    int req = (max_points > 5) ? 5 : max_points;
+    int count = static_cast<int>(M5.Display.getTouch(raw, static_cast<uint_fast8_t>(req)));
     for (int i = 0; i < count; ++i) {
-        auto d = M5.Touch.getDetail(i);
-        out[i].x = d.x;
-        out[i].y = d.y;
-        out[i].pressed = d.isPressed();
-        out[i].just_pressed = d.wasPressed();
+        out[i].x = raw[i].x;
+        out[i].y = raw[i].y;
+        out[i].pressed = true;
+        out[i].just_pressed = !prev_any_pressed;
     }
     return count;
 }
@@ -107,19 +105,23 @@ extern "C" void app_main(void) {
     bool prev_gb_connected = gb.isConnected();
     bool prev_usb_connected = usb_pad.isConnected();
     uint32_t play_frame_idx = 0;
+    bool prev_play_touch = false;
     ui::VirtualPadResult last_vpad_res = {};
 
     while (true) {
         const uint32_t t_ms = nowMs();
         if (state != AppState::kPlaying) {
             M5.update();
+            prev_play_touch = false;
         } else {
-            // Decimate CST3530 touch I2C reads during gameplay (30Hz with virtual pad, 15Hz without)
-            const uint32_t touch_div = cfg.virtual_pad ? 2u : 4u;
-            if ((play_frame_idx % touch_div) == 0) {
-                M5.update();
+            // When virtual pad is ON, read CST3530 directly every frame (60Hz) via
+            // M5.Display.getTouch() so releases are detected with zero lag and no
+            // M5.Touch flick/hold state retention or I2C event backlog.
+            // When virtual pad is OFF, poll at 15Hz just to detect a menu-open tap.
+            if (cfg.virtual_pad || (play_frame_idx % 4u) == 0) {
                 ui::TouchPoint pts[5];
-                int pt_count = readTouchPoints(pts, 5);
+                int pt_count = readDirectTouchPoints(pts, 5, prev_play_touch);
+                prev_play_touch = (pt_count > 0);
                 last_vpad_res = vpad.update(pts, pt_count, cfg.virtual_pad);
             } else {
                 last_vpad_res.open_menu_requested = false;
