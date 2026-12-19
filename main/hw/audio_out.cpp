@@ -11,8 +11,8 @@ void AudioOut::init(uint8_t volume_percent) {
     spk_cfg.stereo = false;
     spk_cfg.dma_buf_count = 8;
     spk_cfg.dma_buf_len = 256;
-    spk_cfg.task_priority = 4;
-    spk_cfg.task_pinned_core = 0;
+    spk_cfg.task_priority = 8;
+    spk_cfg.task_pinned_core = 1;
     M5.Speaker.config(spk_cfg);
     M5.Speaker.begin();
 

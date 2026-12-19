@@ -1,5 +1,6 @@
 # ESP-IDF build & configuration outputs
 build/
+build_*/
 sdkconfig
 sdkconfig.old
 managed_components/
@@ -22,3 +23,10 @@ Thumbs.db
 .idea/
 *.swp
 *~
+
+# device bench builds (local only)
+/.bench/
+
+# local reference copies of puNES (never committed)
+/refs/
+/puNES-master.zip

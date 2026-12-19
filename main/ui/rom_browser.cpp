@@ -46,7 +46,8 @@ bool isHiddenName(const std::string& name) {
 bool isNesFilename(const std::string& name) {
     if (name.size() < 5) return false;
     std::string ext = toLowerAscii(name.substr(name.size() - 4));
-    return ext == ".nes";
+    // Also compressed ROMs, which NesRunner::loadRom() unpacks (emu/rom_archive.cpp)
+    return ext == ".nes" || ext == ".zip" || ext.substr(1) == ".7z" || ext.substr(1) == ".gz";
 }
 
 std::string parentDirectory(const std::string& dir, const std::string& root) {

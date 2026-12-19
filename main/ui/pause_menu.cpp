@@ -18,6 +18,8 @@ constexpr int kPanelW = 416;
 constexpr int kPanelH = 456;
 constexpr int kTitleH = 40;
 constexpr int kRowH = 36;
+constexpr int kRowsFull = 11; // rows of kRowH that fit in the panel
+constexpr int kRowHTight = 33;
 constexpr int kListY = kPanelY + kTitleH + 6;
 
 constexpr uint16_t kColPanelBg   = 0x10A4;
@@ -68,6 +70,7 @@ void PauseMenu::open(const uint16_t* game_fb_rgb565) {
     }
     bg_fb_ = game_fb_rgb565;
     selected_ = kItemResume;
+    dip_open_ = false;
     dirty_ = true;
     prev_touch_ = true; // Require finger lift after opening tap
     toast_msg_.clear();
@@ -77,6 +80,18 @@ void PauseMenu::setToast(const std::string& msg) {
     toast_msg_ = msg;
     toast_until_ms_ = nowMs() + 1800;
     dirty_ = true;
+}
+
+PauseMenu::Rows PauseMenu::visibleRows(const emu::NesRunner& runner) {
+    const bool has_dip = runner.dipSettingCount() > 0;
+    Rows rows = {};
+    for (int item = 0; item < kItemCount; ++item) {
+        if (item != kItemDip || has_dip) {
+            rows.items[rows.count++] = item;
+        }
+    }
+    rows.height = rows.count > kRowsFull ? kRowHTight : kRowH;
+    return rows;
 }
 
 PauseMenuResult PauseMenu::activateItem(int item, int dir,
@@ -117,6 +132,14 @@ PauseMenuResult PauseMenu::activateItem(int item, int dir,
         case kItemReset:
             runner.softReset();
             return PauseMenuResult::kResume;
+
+        case kItemDip:
+            if (dir == 0) {
+                dip_open_ = true;
+                dip_selected_ = 0;
+                dirty_ = true;
+            }
+            break;
 
         case kItemScale: {
             int next = (static_cast<int>(cfg.scale_mode) + (dir < 0 ? 2 : 1)) % 3;
@@ -188,15 +211,26 @@ PauseMenuResult PauseMenu::update(const hw::PadInput& pad,
         dirty_ = true;
     }
 
+    if (dip_open_) {
+        updateDip(pad, runner);
+        return PauseMenuResult::kStayOpen;
+    }
+
+    const Rows rows = visibleRows(runner);
+    int row = 0;
+    while (row < rows.count - 1 && rows.items[row] != selected_) {
+        ++row;
+    }
+
     // Faces Gameboy / USB-A Gamepad control
     const uint8_t rep = pad.repeated;
     const uint8_t jp = pad.just_pressed;
 
     if (rep & hw::kBtnUp) {
-        selected_ = (selected_ > 0) ? (selected_ - 1) : (kItemCount - 1);
+        selected_ = rows.items[(row > 0) ? (row - 1) : (rows.count - 1)];
         dirty_ = true;
     } else if (rep & hw::kBtnDown) {
-        selected_ = (selected_ + 1) % kItemCount;
+        selected_ = rows.items[(row + 1) % rows.count];
         dirty_ = true;
     } else if (rep & hw::kBtnLeft) {
         return activateItem(selected_, -1, runner, audio, cfg);
@@ -224,8 +258,8 @@ PauseMenuResult PauseMenu::update(const hw::PadInput& pad,
                 return PauseMenuResult::kResume;
             }
 
-            if (y >= kListY && y < kListY + kItemCount * kRowH) {
-                int item = (y - kListY) / kRowH;
+            if (y >= kListY && y < kListY + rows.count * rows.height) {
+                int item = rows.items[(y - kListY) / rows.height];
                 selected_ = item;
                 dirty_ = true;
 
@@ -258,6 +292,88 @@ PauseMenuResult PauseMenu::update(const hw::PadInput& pad,
     return PauseMenuResult::kStayOpen;
 }
 
+void PauseMenu::closeDip(emu::NesRunner& runner) {
+    dip_open_ = false;
+    dirty_ = true;
+    if (!runner.saveDip()) {
+        setToast(hw::BoardP4X::isSdMounted() ? "DIP Save Failed" : "No microSD card");
+    }
+}
+
+void PauseMenu::updateDip(const hw::PadInput& pad, emu::NesRunner& runner) {
+    const int count = runner.dipSettingCount();
+    const auto step = [&](int dir) {
+        runner.stepDip(dip_selected_, dir);
+        setToast("Reset NES to apply");
+    };
+
+    const uint8_t rep = pad.repeated;
+    const uint8_t jp = pad.just_pressed;
+    if (count == 0 || (jp & (hw::kBtnB | hw::kBtnStart))) {
+        closeDip(runner);
+        return;
+    }
+    if (rep & hw::kBtnUp) {
+        dip_selected_ = (dip_selected_ + count - 1) % count;
+        dirty_ = true;
+    } else if (rep & hw::kBtnDown) {
+        dip_selected_ = (dip_selected_ + 1) % count;
+        dirty_ = true;
+    } else if (rep & hw::kBtnLeft) {
+        step(-1);
+    } else if ((rep & hw::kBtnRight) || (jp & hw::kBtnA)) {
+        step(+1);
+    }
+
+    auto t = M5.Touch.getDetail(0);
+    if (!t.isPressed()) {
+        prev_touch_ = false;
+        return;
+    }
+    if (prev_touch_) {
+        return;
+    }
+    prev_touch_ = true;
+    const bool inside = t.x >= kPanelX && t.x < kPanelX + kPanelW && t.y >= kPanelY && t.y < kPanelY + kPanelH;
+    if (!inside || t.y < kPanelY + kTitleH) {
+        closeDip(runner);
+    } else if (t.y >= kListY && t.y < kListY + count * kRowH) {
+        dip_selected_ = (t.y - kListY) / kRowH;
+        step(+1);
+    }
+}
+
+void PauseMenu::renderDip(const emu::NesRunner& runner) {
+    auto& c = *s_menu_canvas;
+    const int count = runner.dipSettingCount();
+    for (int i = 0; i < count; ++i) {
+        const int y = kListY + i * kRowH;
+        if (i == dip_selected_) {
+            c.fillRoundRect(kPanelX + 10, y + 2, kPanelW - 20, kRowH - 4, 6, kColRowSel);
+        }
+        c.setTextDatum(textdatum_t::middle_left);
+        c.setTextSize(1);
+        c.setTextColor(kColMuted);
+        c.drawString(runner.dipSettingName(i), kPanelX + 22, y + 9);
+        c.setTextSize(2);
+        c.setTextColor(TFT_WHITE);
+        c.drawString(runner.dipChoiceName(i), kPanelX + 22, y + 24);
+    }
+}
+
+void PauseMenu::drawToast() {
+    if (toast_msg_.empty()) {
+        return;
+    }
+    auto& c = *s_menu_canvas;
+    c.fillRoundRect(80, kPanelY + kPanelH - 42, 320, 32, 8, 0x0320);
+    c.drawRoundRect(80, kPanelY + kPanelH - 42, 320, 32, 8, kColAccent);
+    c.setTextDatum(textdatum_t::middle_center);
+    c.setTextColor(TFT_WHITE);
+    c.setTextSize(2);
+    c.drawString(toast_msg_.c_str(), 240, kPanelY + kPanelH - 26);
+}
+
 void PauseMenu::render(const emu::NesRunner& runner, const AppConfig& cfg) {
     if (!dirty_ || !s_menu_canvas) {
         return;
@@ -286,7 +402,7 @@ void PauseMenu::render(const emu::NesRunner& runner, const AppConfig& cfg) {
     c.setTextDatum(textdatum_t::middle_left);
     c.setTextColor(0xFD20);
     c.setTextSize(2);
-    c.drawString("EMULATOR MENU", kPanelX + 18, kPanelY + 22);
+    c.drawString(dip_open_ ? "< DIP SWITCHES" : "EMULATOR MENU", kPanelX + 18, kPanelY + 22);
 
     // Power / Battery indicator
     char hdr_info[24];
@@ -306,11 +422,19 @@ void PauseMenu::render(const emu::NesRunner& runner, const AppConfig& cfg) {
     c.drawString(hdr_info, kPanelX + kPanelW - 18, kPanelY + 22);
     c.drawFastHLine(kPanelX + 10, kPanelY + kTitleH, kPanelW - 20, kColPanelEdge);
 
+    if (dip_open_) {
+        renderDip(runner);
+        drawToast();
+        c.pushSprite(0, 0);
+        return;
+    }
+
     static const char* kLabels[kItemCount] = {
         "Resume Game",
         "Save State",
         "Load State",
         "Reset NES",
+        "DIP Switches",
         "Display",
         "Volume",
         "Brightness",
@@ -320,18 +444,21 @@ void PauseMenu::render(const emu::NesRunner& runner, const AppConfig& cfg) {
         "Exit to ROM Menu",
     };
 
-    for (int i = 0; i < kItemCount; ++i) {
-        const int y = kListY + i * kRowH;
+    const Rows rows = visibleRows(runner);
+    const int row_h = rows.height;
+    for (int row = 0; row < rows.count; ++row) {
+        const int i = rows.items[row];
+        const int y = kListY + row * row_h;
         const bool sel = (i == selected_);
 
         if (sel) {
-            c.fillRoundRect(kPanelX + 10, y + 2, kPanelW - 20, kRowH - 4, 6, kColRowSel);
+            c.fillRoundRect(kPanelX + 10, y + 2, kPanelW - 20, row_h - 4, 6, kColRowSel);
         }
 
         c.setTextDatum(textdatum_t::middle_left);
         c.setTextSize(2);
         c.setTextColor((i == kItemExit) ? 0xDD57 : TFT_WHITE); // subtle pale pink for Exit
-        c.drawString(kLabels[i], kPanelX + 22, y + kRowH / 2);
+        c.drawString(kLabels[i], kPanelX + 22, y + row_h / 2);
 
         // Right-side value / controls
         if (i == kItemSaveSlot || i == kItemLoadSlot) {
@@ -341,7 +468,7 @@ void PauseMenu::render(const emu::NesRunner& runner, const AppConfig& cfg) {
                 bool exists = runner.hasState(s);
                 bool cur = (s == active_slot_);
                 uint16_t fill = cur ? 0x04D3 : kColBtn;
-                c.fillRoundRect(bx, by, 45, kRowH - 10, 5, fill);
+                c.fillRoundRect(bx, by, 45, row_h - 10, 5, fill);
                 if (exists) {
                     c.fillCircle(bx + 37, by + 7, 3, kColAccent);
                 }
@@ -349,48 +476,40 @@ void PauseMenu::render(const emu::NesRunner& runner, const AppConfig& cfg) {
                 std::snprintf(sn, sizeof(sn), "%d", s + 1);
                 c.setTextDatum(textdatum_t::middle_center);
                 c.setTextColor(TFT_WHITE);
-                c.drawString(sn, bx + 20, y + kRowH / 2);
+                c.drawString(sn, bx + 20, y + row_h / 2);
             }
         } else if (i == kItemScale) {
             c.setTextDatum(textdatum_t::middle_right);
             c.setTextColor(0x07FF);
-            c.drawString(scaleModeName(cfg.scale_mode), kPanelX + kPanelW - 22, y + kRowH / 2);
+            c.drawString(scaleModeName(cfg.scale_mode), kPanelX + kPanelW - 22, y + row_h / 2);
         } else if (i == kItemVolume || i == kItemBrightness) {
             uint8_t val = (i == kItemVolume) ? cfg.volume : cfg.brightness;
-            c.fillRoundRect(244, y + 5, 40, kRowH - 10, 5, kColBtn);
-            c.fillRoundRect(392, y + 5, 40, kRowH - 10, 5, kColBtn);
+            c.fillRoundRect(244, y + 5, 40, row_h - 10, 5, kColBtn);
+            c.fillRoundRect(392, y + 5, 40, row_h - 10, 5, kColBtn);
             c.setTextDatum(textdatum_t::middle_center);
             c.setTextColor(TFT_WHITE);
-            c.drawString("-", 264, y + kRowH / 2);
-            c.drawString("+", 412, y + kRowH / 2);
+            c.drawString("-", 264, y + row_h / 2);
+            c.drawString("+", 412, y + row_h / 2);
 
             char vb[12];
             std::snprintf(vb, sizeof(vb), "%u%%", static_cast<unsigned>(val));
             c.setTextColor(0x07FF);
-            c.drawString(vb, 338, y + kRowH / 2);
+            c.drawString(vb, 338, y + row_h / 2);
         } else if (i == kItemFps || i == kItemVirtualPad) {
             bool on = (i == kItemFps) ? cfg.show_fps : cfg.virtual_pad;
-            c.fillRoundRect(356, y + 5, 76, kRowH - 10, 5, on ? 0x03A0 : kColBtn);
+            c.fillRoundRect(356, y + 5, 76, row_h - 10, 5, on ? 0x03A0 : kColBtn);
             c.setTextDatum(textdatum_t::middle_center);
             c.setTextColor(on ? kColAccent : kColMuted);
-            c.drawString(on ? "ON" : "OFF", 394, y + kRowH / 2);
+            c.drawString(on ? "ON" : "OFF", 394, y + row_h / 2);
         } else if (i == kItemScreenshot) {
-            c.fillRoundRect(356, y + 5, 76, kRowH - 10, 5, kColBtn);
+            c.fillRoundRect(356, y + 5, 76, row_h - 10, 5, kColBtn);
             c.setTextDatum(textdatum_t::middle_center);
             c.setTextColor(0xFFE0);
-            c.drawString("5 SEC", 394, y + kRowH / 2);
+            c.drawString("5 SEC", 394, y + row_h / 2);
         }
     }
 
-    // Toast overlay at bottom of panel
-    if (!toast_msg_.empty()) {
-        c.fillRoundRect(80, kPanelY + kPanelH - 42, 320, 32, 8, 0x0320);
-        c.drawRoundRect(80, kPanelY + kPanelH - 42, 320, 32, 8, kColAccent);
-        c.setTextDatum(textdatum_t::middle_center);
-        c.setTextColor(TFT_WHITE);
-        c.setTextSize(2);
-        c.drawString(toast_msg_.c_str(), 240, kPanelY + kPanelH - 26);
-    }
+    drawToast();
 
     c.pushSprite(0, 0);
 }

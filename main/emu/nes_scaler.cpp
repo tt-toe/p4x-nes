@@ -4,6 +4,57 @@
 
 namespace emu {
 
+namespace {
+
+// Expand one 256-pixel row to 480 pixels and write it to two rows at once.
+// 256:480 is 8:15, so every 8 source pixels become 7 doubled pixels and 1 single one. This is
+// exactly dst[x] = src[x * 256 / 480]. Two such groups fill 15 aligned 32-bit words.
+// Pass the same pointer twice when the row is shown only once.
+void expandRow(const uint8_t* s, const uint16_t* pal, uint32_t* d0, uint32_t* d1) {
+    const auto put = [&d0, &d1](uint32_t left, uint32_t right) {
+        const uint32_t v = left | (right << 16);
+        *d0++ = v;
+        *d1++ = v;
+    };
+    for (const uint8_t* end = s + kNesWidth; s != end; s += 16) {
+        for (int i = 0; i < 7; ++i) {
+            const uint32_t p = pal[s[i]];
+            put(p, p);
+        }
+        uint32_t prev = pal[s[8]];
+        put(pal[s[7]], prev);
+        for (int i = 9; i < 16; ++i) {
+            const uint32_t p = pal[s[i]];
+            put(prev, p);
+            prev = p;
+        }
+    }
+}
+
+// Same as expandRow(), mirrored left to right.
+void expandRowMirrored(const uint8_t* s, const uint16_t* pal, uint32_t* d0, uint32_t* d1) {
+    const auto put = [&d0, &d1](uint32_t left, uint32_t right) {
+        const uint32_t v = left | (right << 16);
+        *d0++ = v;
+        *d1++ = v;
+    };
+    for (const uint8_t* g = s + kNesWidth - 16; g >= s; g -= 16) {
+        uint32_t prev = pal[g[15]];
+        for (int i = 14; i >= 8; --i) {
+            const uint32_t p = pal[g[i]];
+            put(prev, p);
+            prev = p;
+        }
+        put(prev, pal[g[7]]);
+        for (int i = 6; i >= 0; --i) {
+            const uint32_t p = pal[g[i]];
+            put(p, p);
+        }
+    }
+}
+
+} // namespace
+
 NesScaler::NesScaler() {
     setScaleMode(ScaleMode::kAspectFit, false);
 }
@@ -52,9 +103,6 @@ void NesScaler::rebuildLut() {
             break;
     }
 
-    for (int x = 0; x < viewport_.dst_w; ++x) {
-        x_lut_[x] = static_cast<uint16_t>((x * kNesWidth) / viewport_.dst_w);
-    }
     for (int y = 0; y < viewport_.dst_h; ++y) {
         y_lut_[y] = static_cast<uint16_t>((y * kNesHeight) / viewport_.dst_h);
     }
@@ -62,7 +110,19 @@ void NesScaler::rebuildLut() {
 
 void NesScaler::scaleFrame(const uint8_t* src_indices, int src_pitch, uint16_t* dst_rgb565,
                            bool rotate180, bool clear_bars) const {
+    scaleRows(src_indices, src_pitch, dst_rgb565, rotate180, clear_bars, 0, kOutHeight);
+}
+
+// Writes only the output rows row_begin to row_end - 1 (physical rows when rotate180 is set). Every
+// written row is the same as with scaleFrame(). dst_rgb565 points to the start of row dst_row0.
+void NesScaler::scaleRows(const uint8_t* src_indices, int src_pitch, uint16_t* dst_rgb565,
+                          bool rotate180, bool clear_bars, int row_begin, int row_end, int dst_row0) const {
     if (!src_indices || !dst_rgb565) {
+        return;
+    }
+    row_begin = row_begin < 0 ? 0 : row_begin;
+    row_end = row_end > kOutHeight ? kOutHeight : row_end;
+    if (row_begin >= row_end) {
         return;
     }
 
@@ -71,118 +131,76 @@ void NesScaler::scaleFrame(const uint8_t* src_indices, int src_pitch, uint16_t* 
     const int dst_w = viewport_.dst_w;
     const int dst_h = viewport_.dst_h;
     const uint16_t* pal = palette_;
-
-    if (!rotate180) {
-        if (clear_bars) {
-            if (dst_y > 0) {
-                std::memset(dst_rgb565, 0, static_cast<size_t>(dst_y) * kOutWidth * sizeof(uint16_t));
-            }
-            const int bottom_y = dst_y + dst_h;
-            if (bottom_y < kOutHeight) {
-                std::memset(dst_rgb565 + bottom_y * kOutWidth, 0,
-                            static_cast<size_t>(kOutHeight - bottom_y) * kOutWidth * sizeof(uint16_t));
-            }
+    // Output rows of the picture and the side bars, as in the frame before rotation
+    const int pic_x = rotate180 ? kOutWidth - (dst_x + dst_w) : dst_x;
+    const int pic_y = rotate180 ? kOutHeight - (dst_y + dst_h) : dst_y;
+    const auto inside = [row_begin, row_end](int row) { return row >= row_begin && row < row_end; };
+    const auto clearRows = [&](int from, int to) {
+        from = from < row_begin ? row_begin : from;
+        to = to > row_end ? row_end : to;
+        if (from < to) {
+            std::memset(dst_rgb565 + (from - dst_row0) * kOutWidth, 0,
+                        static_cast<size_t>(to - from) * kOutWidth * sizeof(uint16_t));
         }
+    };
 
-        if (mode_ == ScaleMode::kPixel1x) {
-            for (int y = 0; y < dst_h; ++y) {
-                const uint8_t* src_row = src_indices + y * src_pitch;
-                uint16_t* dst_row = dst_rgb565 + (dst_y + y) * kOutWidth;
-                if (clear_bars && dst_x > 0) {
-                    std::memset(dst_row, 0, static_cast<size_t>(dst_x) * sizeof(uint16_t));
-                    std::memset(dst_row + dst_x + dst_w, 0,
-                                static_cast<size_t>(kOutWidth - (dst_x + dst_w)) * sizeof(uint16_t));
-                }
-                auto* out32 = reinterpret_cast<uint32_t*>(dst_row + dst_x);
+    if (clear_bars) {
+        clearRows(0, pic_y);
+        clearRows(pic_y + dst_h, kOutHeight);
+    }
+
+    if (mode_ == ScaleMode::kPixel1x) {
+        const int first = (row_begin - pic_y) > 0 ? row_begin - pic_y : 0;
+        const int last = (row_end - pic_y) < dst_h ? row_end - pic_y : dst_h;
+        for (int y = first; y < last; ++y) {
+            const uint8_t* src_row = src_indices + (rotate180 ? (dst_h - 1) - y : y) * src_pitch;
+            uint16_t* dst_row = dst_rgb565 + (pic_y + y - dst_row0) * kOutWidth;
+            if (clear_bars && pic_x > 0) {
+                std::memset(dst_row, 0, static_cast<size_t>(pic_x) * sizeof(uint16_t));
+                std::memset(dst_row + pic_x + dst_w, 0,
+                            static_cast<size_t>(kOutWidth - (pic_x + dst_w)) * sizeof(uint16_t));
+            }
+            auto* out32 = reinterpret_cast<uint32_t*>(dst_row + pic_x);
+            if (!rotate180) {
                 for (int x = 0; x < dst_w; x += 2) {
                     uint32_t p0 = pal[src_row[x]];
                     uint32_t p1 = pal[src_row[x + 1]];
                     out32[x >> 1] = p0 | (p1 << 16);
                 }
-            }
-            return;
-        }
-
-        int prev_src_y = -1;
-        for (int y = 0; y < dst_h; ++y) {
-            const int src_y = y_lut_[y];
-            uint16_t* dst_row = dst_rgb565 + (dst_y + y) * kOutWidth + dst_x;
-            if (src_y == prev_src_y && y > 0) {
-                std::memcpy(dst_row, dst_rgb565 + (dst_y + y - 1) * kOutWidth + dst_x,
-                            static_cast<size_t>(dst_w) * sizeof(uint16_t));
-                continue;
-            }
-            prev_src_y = src_y;
-
-            const uint8_t* src_row = src_indices + src_y * src_pitch;
-            auto* out32 = reinterpret_cast<uint32_t*>(dst_row);
-            for (int x = 0; x < dst_w; x += 2) {
-                uint32_t p0 = pal[src_row[x_lut_[x]]];
-                uint32_t p1 = pal[src_row[x_lut_[x + 1]]];
-                out32[x >> 1] = p0 | (p1 << 16);
+            } else {
+                for (int px = 0; px < dst_w; px += 2) {
+                    int sx0 = (dst_w - 1) - px;
+                    uint32_t p0 = pal[src_row[sx0]];
+                    uint32_t p1 = pal[src_row[sx0 - 1]];
+                    out32[px >> 1] = p0 | (p1 << 16);
+                }
             }
         }
         return;
     }
 
-    // --- Fast 180-degree pre-rotated path (direct to ST7102 MIPI-DSI framebuffer) ---
-    // Physical pixel (px, py) corresponds to logical pixel (479 - px, 479 - py).
-    const int phys_x0 = kOutWidth - (dst_x + dst_w);
-    const int phys_y0 = kOutHeight - (dst_y + dst_h);
-
-    if (clear_bars) {
-        if (phys_y0 > 0) {
-            std::memset(dst_rgb565, 0, static_cast<size_t>(phys_y0) * kOutWidth * sizeof(uint16_t));
-        }
-        const int phys_y1 = phys_y0 + dst_h;
-        if (phys_y1 < kOutHeight) {
-            std::memset(dst_rgb565 + phys_y1 * kOutWidth, 0,
-                        static_cast<size_t>(kOutHeight - phys_y1) * kOutWidth * sizeof(uint16_t));
-        }
-    }
-
-    if (mode_ == ScaleMode::kPixel1x) {
-        for (int py = 0; py < dst_h; ++py) {
-            const int src_y = (dst_h - 1) - py;
-            const uint8_t* src_row = src_indices + src_y * src_pitch;
-            uint16_t* dst_row = dst_rgb565 + (phys_y0 + py) * kOutWidth;
-            if (clear_bars && phys_x0 > 0) {
-                std::memset(dst_row, 0, static_cast<size_t>(phys_x0) * sizeof(uint16_t));
-                std::memset(dst_row + phys_x0 + dst_w, 0,
-                            static_cast<size_t>(kOutWidth - (phys_x0 + dst_w)) * sizeof(uint16_t));
-            }
-            auto* out32 = reinterpret_cast<uint32_t*>(dst_row + phys_x0);
-            for (int px = 0; px < dst_w; px += 2) {
-                int sx0 = (dst_w - 1) - px;
-                uint32_t p0 = pal[src_row[sx0]];
-                uint32_t p1 = pal[src_row[sx0 - 1]];
-                out32[px >> 1] = p0 | (p1 << 16);
-            }
-        }
-        return;
-    }
-
-    int prev_src_y = -1;
-    for (int py = 0; py < dst_h; ++py) {
-        const int log_y = (dst_h - 1) - py;
+    // Each source row is shown once or twice, never more: write both output rows at once.
+    for (int y = 0; y < dst_h;) {
+        const int log_y = rotate180 ? (dst_h - 1) - y : y;
         const int src_y = y_lut_[log_y];
-        uint16_t* dst_row = dst_rgb565 + (phys_y0 + py) * kOutWidth + phys_x0;
-
-        if (src_y == prev_src_y && py > 0) {
-            std::memcpy(dst_row, dst_rgb565 + (phys_y0 + py - 1) * kOutWidth + phys_x0,
-                        static_cast<size_t>(dst_w) * sizeof(uint16_t));
-            continue;
+        const bool twice = rotate180 ? (log_y > 0) && (y_lut_[log_y - 1] == src_y)
+                                     : (y + 1 < dst_h) && (y_lut_[y + 1] == src_y);
+        const int out0 = pic_y + y;
+        const int out1 = twice ? out0 + 1 : out0;
+        if (inside(out0) || inside(out1)) {
+            const int a = inside(out0) ? out0 : out1;
+            const int b = inside(out1) ? out1 : out0;
+            auto* row0 = reinterpret_cast<uint32_t*>(dst_rgb565 + (a - dst_row0) * kOutWidth);
+            auto* row1 = reinterpret_cast<uint32_t*>(dst_rgb565 + (b - dst_row0) * kOutWidth);
+            if (rotate180) {
+                expandRowMirrored(src_indices + src_y * src_pitch, pal, row0, row1);
+            } else {
+                expandRow(src_indices + src_y * src_pitch, pal, row0, row1);
+            }
+        } else if (out0 >= row_end) {
+            break;
         }
-        prev_src_y = src_y;
-
-        const uint8_t* src_row = src_indices + src_y * src_pitch;
-        auto* out32 = reinterpret_cast<uint32_t*>(dst_row);
-        for (int px = 0; px < dst_w; px += 2) {
-            int lx = (dst_w - 1) - px;
-            uint32_t p0 = pal[src_row[x_lut_[lx]]];
-            uint32_t p1 = pal[src_row[x_lut_[lx - 1]]];
-            out32[px >> 1] = p0 | (p1 << 16);
-        }
+        y += twice ? 2 : 1;
     }
 }
 

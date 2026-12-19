@@ -431,8 +431,8 @@ bool UsbGamepad::init() {
         return false;
     }
 
-    xTaskCreatePinnedToCore(usbHostLibTask, "usb_lib", 4096, nullptr, 3, nullptr, 0);
-    xTaskCreatePinnedToCore(usbClientTask, "usb_pad", 4096, nullptr, 3, nullptr, 0);
+    xTaskCreatePinnedToCore(usbHostLibTask, "usb_lib", 4096, nullptr, 3, nullptr, 1);
+    xTaskCreatePinnedToCore(usbClientTask, "usb_pad", 4096, nullptr, 3, nullptr, 1);
     ESP_LOGI(TAG, "USB-A HID/XInput gamepad host initialized");
     return true;
 }

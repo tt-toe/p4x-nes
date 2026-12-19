@@ -2,13 +2,18 @@
 
 [English (README.md)](./README.md)
 
-**M5Stack CoreP4X**（ESP32-P4NRW32X rev v3.2）と **Faces1 / Faces2 / Faces3 Bottom**、および **Faces Gameboy** コントローラーを組み合わせた環境で動作する、ネイティブ **60 fps NES エミュレータ** です。**ESP-IDF v5.5**、**M5Unified / M5GFX**、**Nofrendo** で構築しています。
+**M5Stack CoreP4X**（ESP32-P4NRW32X rev v3.2）と **Faces1 / Faces2 / Faces3 Bottom**、および **Faces Gameboy** コントローラーを組み合わせた環境で動作する、ネイティブ **60 fps NES エミュレータ** です。**ESP-IDF v5.5**、**M5Unified / M5GFX**、エミュレーションコア **puNES** で構築しています。
 
 ## 主な機能
 
 - **デュアルコア 60 fps フルスピード動作**:
-  - **Core 0**: Nofrendo 6502/PPU/APU エミュレーション、ES8311 I2S 音声ストリーミング（22,050 Hz）、入力制御。
-  - **Core 1**: ST7102 480×480 MIPI-DSI RGB565 生フレームバッファへのゼロコピー直接描画（32-bit ペア書込＋180° 事前回転 LUT スケーリング）。
+  - **Core 0**: puNES の CPU・PPU・APU・マッパーのエミュレーションだけを実行。イベントスケジューラにより PPU と APU は CPU の後から必要なときだけ追いつき、出力はサイクル単位で動く元の puNES と一致します。
+  - **Core 1**: ST7102 480×480 MIPI-DSI RGB565 フレームバッファへの表示（内部 RAM での帯状スケーリング＋DMA 転送）、ES8311 I2S 音声出力（22,050 Hz、レート制御付き）、VRC7 FM 音源の合成、UI、microSD、USB。
+- **puNES コア**:
+  - puNES の全 417 iNES / NES 2.0 マッパー番号に対応。一般的なマッパーは 60 fps で動作。
+  - 拡張音源（VRC6、VRC7、FME7、MMC5、N163 など）と、puNES のデータベースによるヘッダー補正。
+  - PAL・Dendy 用のゲームも NTSC のタイミングで動作。
+  - 光線銃、パドル、マウス、キーボード、VS System のコインなどはエミュレートしますが、この機器では操作手段はありません。
 - **Faces1 / Faces2 / Faces3 Bottom + Faces Gameboy 対応**:
   - メインメニュー右上の `[FACES1]` / `[FACES2]` / `[FACES3]` ボタン（タッチまたは `SELECT`）からいつでも切替可能（設定は microSD に自動保存）。
   - **FACES1**: INT 駆動（`GPIO39` = M5-Bus pin 21）による `I2C0 0x08` 読み出し＋100 ms フォールバック同期。
@@ -22,6 +27,7 @@
   - プレイ中に画面をタップ（仮想パッド ON 時は上部中央の `MENU` タブ、または `SELECT + START` 0.7 秒長押し）して一時停止メニューを表示：
     - **Resume Game**（再開） / **Reset NES**（リセット） / **Exit to ROM Menu**（ROM 選択へ戻る）
     - **Save State / Load State**（ROM ごとに 4 スロット、microSD 保存）＋電池バックアップ SRAM（`.sav`）自動保存
+    - **DIP Switches**（DIP スイッチのあるゲームだけ。puNES の DIP スイッチ定義を使用。ゲームごとに microSD へ保存し、次の `Reset NES` で反映）
     - **Display**: `1x Pixel`（256×240 等倍）、`Aspect Fit`（480×450 比率維持）、`Full 480x480`（全画面）
     - **Volume**（音量 0〜100%）＆ **Brightness**（画面輝度 10〜100%）
     - **FPS Overlay**（FPS 表示 ON / OFF）
@@ -88,7 +94,7 @@ idf.py -p /dev/ttyACM0 flash monitor
 
 ## microSD カード構成
 
-FAT32 microSD カードの任意のフォルダに `.nes` ROM を配置してください（`/nes` または `/NES` がある場合は初期ディレクトリとして開きます）。セーブデータや設定は `.p4x-nes/` に分離保存されるため、ROM フォルダを汚しません。
+FAT32 microSD カードの任意のフォルダに `.nes` ROM を配置してください（`/nes` または `/NES` がある場合は初期ディレクトリとして開きます）。圧縮した ROM（`.zip`、`.7z`、`.gz`）もそのまま読み込めます。アーカイブ内で名前が `.nes` で終わる最初のファイルを使います。セーブデータや設定は `.p4x-nes/` に分離保存されるため、ROM フォルダを汚しません。
 
 ```text
 /sdcard/
@@ -96,7 +102,8 @@ FAT32 microSD カードの任意のフォルダに `.nes` ROM を配置してく
 └── .p4x-nes/
     ├── config.ini              # 設定保存（音量・輝度・スケーリング・Faces1-3・最終ディレクトリ）
     ├── saves/<rom>_<hash>.sav  # 電池バックアップ SRAM セーブ
-    └── states/<rom>_<hash>.ss0 # ステートセーブスロット 0..3（SNSS 形式）
+    ├── states/<rom>_<hash>.ss0 # ステートセーブスロット 0..3（P4XS 形式、チェックサム付き）
+    └── dip/<PRG CRC32>.ini     # DIP スイッチ設定（ゲームごとに 1 ファイル）
 ```
 
 ---
@@ -105,19 +112,20 @@ FAT32 microSD カードの任意のフォルダに `.nes` ROM を配置してく
 
 ### ホスト単体テスト
 
-`FacesGameboyState`、`NesScaler`（180° 回転・パレットミラー含む）、`RomBrowser` ヘルパ、`VirtualPad` の単体テストをホスト PC 上で実行できます：
+`FacesGameboyState`、`NesScaler`（180° 回転・パレットミラー含む）、`RomBrowser` ヘルパ、`VirtualPad`、DIP スイッチ定義、セーブファイル、圧縮 ROM の単体テストをホスト PC 上で実行できます：
 
 ```sh
-mkdir -p tests/build
-g++ -std=c++17 -Wall -Wextra -Werror -DHOST_UNIT_TEST -Imain \
-    tests/test_host.cpp \
-    main/hw/faces_gb.cpp \
-    main/hw/usb_gamepad.cpp \
-    main/emu/nes_scaler.cpp \
-    main/ui/rom_browser.cpp \
-    main/ui/virtual_pad.cpp \
-    -o tests/build/test_host && ./tests/build/test_host
+tests/run_host_tests.sh
 ```
+
+puNES コアのテスト（ミキサー、入力デバイス、ステートセーブ、デモ ROM の基準出力、マッパー、高速経路とサイクル単位の経路をランダムなプログラムで比較）は次で実行できます：
+
+```sh
+tests/run_core_tests.sh        # 一般的なマッパーのみ
+tests/run_core_tests.sh full   # 全マッパー番号、ASan・UBSan 付き
+```
+
+`CONFIG_P4X_PERF_LOG`（menuconfig の `P4X NES`）を有効にすると、600 フレームごとに性能の記録を出力します。
 
 ---
 
@@ -131,11 +139,13 @@ p4x-nes/
 ├── main/
 │   ├── main.cpp                # ステートマシン（ROMブラウザ / プレイ / ポーズメニュー）
 │   ├── hw/                     # BoardP4X, FacesGameboy (Faces1/2/3), UsbGamepad (USB-A), AudioOut
-│   ├── emu/                    # NesRunner (デュアルコア), NesScaler (ゼロコピーDSI), OSD, BuiltinRoms
+│   ├── emu/                    # NesRunner (デュアルコア), NesScaler, DIP スイッチ, セーブファイル, 圧縮 ROM
+│   ├── data/dip.cfg            # puNES の DIP スイッチ定義
 │   └── ui/                     # RomBrowser, PauseMenu, VirtualPad, AppConfig
-├── components/nofrendo/        # Nofrendo NES コア（ESP32-P4 / RISC-V / ESP-IDF v5.5 対応）
+├── components/punes_core/      # puNES NES コア（ESP32-P4 / ESP-IDF v5.5 向けに移植）
+├── components/lzma_sdk/        # LZMA SDK の 7z デコーダ（パブリックドメイン）
 ├── roms/poker_shootem.nes      # 内蔵プレイアブル デモ NES ROM（Mapper 4 / MMC3）
-├── tests/test_host.cpp         # ホスト単体テスト
+├── tests/                      # ホスト単体テストとコアのテスト
 └── LICENSE                     # GPLv2 ライセンス
 ```
 
@@ -144,6 +154,8 @@ p4x-nes/
 ## ライセンス・謝辞
 
 - **P4X NES Emulator**（`main/`, `tests/`）: Copyright (c) 2026 TTT（**GPLv2**、[LICENSE](./LICENSE) 参照）
-- **Nofrendo** (`components/nofrendo/`): Copyright (c) 1998–2000 Matthew Conte（**LGPLv2** / **GPLv2**）
+- **puNES**（`components/punes_core/`、`main/data/dip.cfg`）: Copyright (c) 2010–2026 Fabio Cavallo (aka FHorse)（**GPLv2 以降**、`components/punes_core/COPYING` と `AUTHORS` を参照）。`components/punes_core/upstream/` と `main/data/dip.cfg` は puNES からの引用で、元のコメントや名称をそのまま含みます。同梱の他者のコードはそれぞれのライセンスに従います: `blip_buf`（LGPLv2.1）、`emu2413`（MIT）、BSD-3-Clause の `hc55516` と `pic16c5x`。
+- **パレット**: puNES の既定と同じく Shay Green 氏の `nes_ntsc` 0.2.2（LGPLv2.1）で生成。
+- **LZMA SDK**（`components/lzma_sdk/`、7z デコーダ）: Igor Pavlov（**パブリックドメイン**）
 - **M5Unified / M5GFX**: M5Stack
 - **ESP-IDF**: Espressif Systems

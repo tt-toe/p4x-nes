@@ -42,6 +42,7 @@ private:
         kItemSaveSlot,
         kItemLoadSlot,
         kItemReset,
+        kItemDip, // shown only if the game has DIP switches
         kItemScale,
         kItemVolume,
         kItemBrightness,
@@ -52,13 +53,28 @@ private:
         kItemCount
     };
 
+    // The rows on screen, for drawing, touch and up/down alike.
+    struct Rows {
+        int items[kItemCount];
+        int count;
+        int height; // pixels per row
+    };
+    static Rows visibleRows(const emu::NesRunner& runner);
+
+    void updateDip(const hw::PadInput& pad, emu::NesRunner& runner);
+    void renderDip(const emu::NesRunner& runner);
+    void closeDip(emu::NesRunner& runner);
+    void drawToast();
+
     void setToast(const std::string& msg);
     PauseMenuResult activateItem(int item, int dir,
                                  emu::NesRunner& runner,
                                  hw::AudioOut& audio,
                                  AppConfig& cfg);
 
-    int selected_ = 0;
+    int selected_ = 0; // an ItemIndex, not a row
+    bool dip_open_ = false;
+    int dip_selected_ = 0;
     int active_slot_ = 0; // 0..3
     bool dirty_ = true;
     bool prev_touch_ = false;

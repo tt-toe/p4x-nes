@@ -2,13 +2,18 @@
 
 [日本語 (README.ja.md)](./README.ja.md)
 
-A native **60 fps NES emulator** for **M5Stack CoreP4X** (ESP32-P4NRW32X rev v3.2) paired with **Faces1 / Faces2 / Faces3 Bottom** and the **Faces Gameboy** controller, built on **ESP-IDF v5.5**, **M5Unified / M5GFX**, and **Nofrendo**.
+A native **60 fps NES emulator** for **M5Stack CoreP4X** (ESP32-P4NRW32X rev v3.2) paired with **Faces1 / Faces2 / Faces3 Bottom** and the **Faces Gameboy** controller, built on **ESP-IDF v5.5**, **M5Unified / M5GFX**, and the **puNES** emulation core.
 
 ## Features
 
 - **Full-Speed Dual-Core Emulation (60 fps)**:
-  - **Core 0**: Nofrendo 6502/PPU/APU core, 22,050 Hz ES8311 I2S audio streaming, and input polling.
-  - **Core 1**: Zero-copy direct rendering into the ST7102 480×480 MIPI-DSI RGB565 framebuffer with 32-bit paired writes and pre-rotated 180° LUT scaling.
+  - **Core 0**: the puNES CPU, PPU, APU and mapper emulation, alone on its core. An event scheduler lets the PPU and APU run behind the CPU and catch up only when the CPU can notice them; the output is identical to the cycle-by-cycle original.
+  - **Core 1**: display output into the ST7102 480×480 MIPI-DSI RGB565 framebuffer (strip-wise scaling in internal RAM plus DMA copies), 22,050 Hz ES8311 I2S audio with rate control, VRC7 FM synthesis, UI, microSD and USB.
+- **puNES Core**:
+  - All 417 iNES / NES 2.0 mapper numbers of puNES; the common mappers run at 60 fps.
+  - Expansion audio (VRC6, VRC7, FME7, MMC5, N163 and others) and bad-header correction from the puNES database.
+  - PAL and Dendy games run with NTSC timing.
+  - Light gun, paddle, mouse, keyboards, VS System coins and similar devices are emulated, but have no controls on this device.
 - **Faces1 / Faces2 / Faces3 Bottom + Faces Gameboy Support**:
   - Switchable directly from the top-right `[FACES1]` / `[FACES2]` / `[FACES3]` button on the main menu (or `SELECT`), persisted to microSD.
   - **FACES1**: INT-driven (`GPIO39` = M5-Bus pin 21) reads on `I2C0 0x08` + gentle 100 ms fallback sync.
@@ -22,6 +27,7 @@ A native **60 fps NES emulator** for **M5Stack CoreP4X** (ESP32-P4NRW32X rev v3.
   - Tap the screen during gameplay (or top-center `MENU` pill when Virtual Pad is enabled, or hold `SELECT + START` for 0.7 s) to pause and open the overlay menu:
     - **Resume Game** / **Reset NES** / **Exit to ROM Menu**
     - **Save State / Load State** (4 slots per ROM, stored on microSD) + automatic battery-backed SRAM `.sav` persistence
+    - **DIP Switches** (only for games that have them, from the puNES DIP switch list; saved per game on microSD, applied on the next `Reset NES`)
     - **Display Scaling**: `1x Pixel` (256×240), `Aspect Fit` (480×450), `Full 480x480`
     - **Volume** (0–100%) & **Brightness** (10–100%)
     - **FPS Overlay** (`ON` / `OFF`)
@@ -88,7 +94,7 @@ idf.py -p /dev/ttyACM0 flash monitor
 
 ## microSD Layout
 
-Place `.nes` ROM files anywhere on a FAT32 microSD card (if `/nes` or `/NES` exists, the browser opens there by default). Emulator data is stored separately without cluttering your ROM folders:
+Place `.nes` ROM files anywhere on a FAT32 microSD card (if `/nes` or `/NES` exists, the browser opens there by default). Compressed ROMs (`.zip`, `.7z`, `.gz`) are opened directly: the first file in the archive whose name ends in `.nes` is loaded. Emulator data is stored separately without cluttering your ROM folders:
 
 ```text
 /sdcard/
@@ -96,7 +102,8 @@ Place `.nes` ROM files anywhere on a FAT32 microSD card (if `/nes` or `/NES` exi
 └── .p4x-nes/
     ├── config.ini              # Persisted settings (volume, brightness, scaling, Faces1-3, last dir)
     ├── saves/<rom>_<hash>.sav  # Battery-backed SRAM saves
-    └── states/<rom>_<hash>.ss0 # Save state slots 0..3 (SNSS format)
+    ├── states/<rom>_<hash>.ss0 # Save state slots 0..3 (P4XS format, with checksum)
+    └── dip/<PRG CRC32>.ini     # DIP switch settings, one file per game
 ```
 
 ---
@@ -105,19 +112,20 @@ Place `.nes` ROM files anywhere on a FAT32 microSD card (if `/nes` or `/NES` exi
 
 ### Host Unit Tests
 
-Run the host-side unit tests for `FacesGameboyState`, `NesScaler` (including 180° rotation and palette mirroring), `RomBrowser` helpers, and `VirtualPad`:
+Run the host-side unit tests for `FacesGameboyState`, `NesScaler` (including 180° rotation and palette mirroring), `RomBrowser` helpers, `VirtualPad`, the DIP switch definitions, save files and compressed ROMs:
 
 ```sh
-mkdir -p tests/build
-g++ -std=c++17 -Wall -Wextra -Werror -DHOST_UNIT_TEST -Imain \
-    tests/test_host.cpp \
-    main/hw/faces_gb.cpp \
-    main/hw/usb_gamepad.cpp \
-    main/emu/nes_scaler.cpp \
-    main/ui/rom_browser.cpp \
-    main/ui/virtual_pad.cpp \
-    -o tests/build/test_host && ./tests/build/test_host
+tests/run_host_tests.sh
 ```
+
+Tests of the puNES core (mixer, input devices, save states, demo ROM reference, mappers, and random programs that compare the fast path with the cycle-by-cycle path):
+
+```sh
+tests/run_core_tests.sh        # common mappers only
+tests/run_core_tests.sh full   # all mapper numbers, with ASan and UBSan
+```
+
+`CONFIG_P4X_PERF_LOG` (menuconfig, `P4X NES`) prints a performance line every 600 frames.
 
 ---
 
@@ -131,11 +139,13 @@ p4x-nes/
 ├── main/
 │   ├── main.cpp                # Top-level state machine (Browser / Playing / PauseMenu)
 │   ├── hw/                     # BoardP4X, FacesGameboy (Faces1/2/3), UsbGamepad (USB-A), AudioOut
-│   ├── emu/                    # NesRunner (dual-core), NesScaler (zero-copy DSI), OSD, BuiltinRoms
+│   ├── emu/                    # NesRunner (dual-core), NesScaler, DIP switches, save files, archives
+│   ├── data/dip.cfg            # DIP switch definitions from puNES
 │   └── ui/                     # RomBrowser, PauseMenu, VirtualPad, AppConfig
-├── components/nofrendo/        # Nofrendo NES core (ported for ESP32-P4 / RISC-V / ESP-IDF v5.5)
+├── components/punes_core/      # puNES NES core, ported to ESP32-P4 / ESP-IDF v5.5
+├── components/lzma_sdk/        # 7z decoder from the LZMA SDK (public domain)
 ├── roms/poker_shootem.nes      # Embedded playable demo NES ROM (Mapper 4 / MMC3)
-├── tests/test_host.cpp         # Host unit tests
+├── tests/                      # Host unit tests and core tests
 └── LICENSE                     # GPLv2 license
 ```
 
@@ -144,6 +154,8 @@ p4x-nes/
 ## Credits & License
 
 - **P4X NES Emulator** (`main/`, `tests/`): Copyright (c) 2026 TTT, licensed under **GPLv2** (see [LICENSE](./LICENSE)).
-- **Nofrendo** (`components/nofrendo/`): Copyright (c) 1998–2000 Matthew Conte, licensed under **LGPLv2** / **GPLv2**.
+- **puNES** (`components/punes_core/`, `main/data/dip.cfg`): Copyright (c) 2010–2026 Fabio Cavallo (aka FHorse), licensed under **GPLv2 or later** (see `components/punes_core/COPYING` and `AUTHORS`). `components/punes_core/upstream/` and `main/data/dip.cfg` are quoted from puNES, with its original comments and names. Included third-party parts keep their own licenses: `blip_buf` (LGPLv2.1), `emu2413` (MIT), and the BSD-3-Clause files `hc55516` and `pic16c5x`.
+- **Palette**: generated with `nes_ntsc` 0.2.2 by Shay Green (LGPLv2.1), as puNES does by default.
+- **LZMA SDK** (`components/lzma_sdk/`, 7z decoder): Igor Pavlov, **public domain**.
 - **M5Unified / M5GFX**: Provided by M5Stack.
 - **ESP-IDF**: Provided by Espressif Systems.

@@ -6,8 +6,12 @@ idf_component_register(
         "hw/usb_gamepad.cpp"
         "hw/audio_out.cpp"
         "emu/nes_scaler.cpp"
-        "emu/nes_osd.cpp"
+        "emu/nes_paths.cpp"
         "emu/nes_runner.cpp"
+        "emu/nes_core_punes.cpp"
+        "emu/nes_dip.cpp"
+        "emu/nes_files.cpp"
+        "emu/rom_archive.cpp"
         "ui/app_config.cpp"
         "ui/rom_browser.cpp"
         "ui/virtual_pad.cpp"
@@ -18,7 +22,8 @@ idf_component_register(
         "emu"
         "ui"
     REQUIRES
-        nofrendo
+        punes_core
+        lzma_sdk
         m5unified
         fatfs
         sdmmc
@@ -26,6 +31,8 @@ idf_component_register(
         esp_timer
         vfs
         usb
+    EMBED_TXTFILES
+        "data/dip.cfg"
     EMBED_FILES
         "../roms/poker_shootem.nes"
 )

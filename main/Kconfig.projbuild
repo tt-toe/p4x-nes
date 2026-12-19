@@ -1,0 +1,11 @@
+menu "P4X NES"
+
+    config P4X_PERF_LOG
+        bool "Print performance measurements while a game runs"
+        default n
+        help
+            Prints one PERF line every 600 emulated frames (about 10 s): average, 99th percentile
+            and maximum Core 0 times, average Core 1 times, skipped display frames and
+            free internal RAM. For development only.
+
+endmenu
